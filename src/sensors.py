@@ -20,6 +20,55 @@ import numpy as np
 from src.robot import Robot
 
 
+class MagnetometerSensor:
+    """
+    @brief Simulated magnetometer providing absolute heading measurements.
+
+    @details
+    Models a compass sensor that measures the robot heading angle directly
+    in the world frame. Includes Gaussian white noise but no bias drift,
+    which is the key advantage over gyroscope-based heading estimation.
+
+    Unlike the gyroscope, the magnetometer provides an absolute heading
+    reference that does not drift over time. However it is susceptible to
+    magnetic interference from motors, metal surfaces, and nearby electronics.
+
+    Output:
+    - theta: absolute heading in radians, wrapped to [-pi, pi)
+    """
+
+    def __init__(self, noise_std: float = 0.05, rng: np.random.Generator | None = None) -> None:
+        """
+        @brief Initialise magnetometer sensor model.
+
+        @param noise_std Standard deviation of heading measurement noise in radians.
+                         Use MAG_HIGH_QUALITY.noise_std or MAG_NOISE.noise_std
+                         from main.py for standard presets.
+        @param rng Optional random number generator for reproducibility
+        """
+        # White noise standard deviation on heading measurement
+        # No bias drift - magnetometer provides an absolute heading reference
+        self.noise_std = noise_std
+        self._rng = rng or np.random.default_rng()
+
+    def read(self, robot: Robot) -> dict[str, float]:
+        """
+        @brief Sample heading measurement from ground-truth robot state.
+
+        @param robot Ground-truth robot instance
+
+        @return Dictionary containing:
+            - theta: absolute heading in radians, wrapped to [-pi, pi)
+        """
+        # True heading corrupted by white noise only
+        # No bias drift - magnetometer provides absolute heading reference
+        true_theta = robot.theta
+
+        # Wrap to [-pi, pi) for consistent angle representation
+        meas_theta = true_theta + self._rng.normal(0.0, self.noise_std)
+        
+        return {"theta": float(meas_theta)}
+
 class IMUSensor:
     """
     @brief Simulated inertial measurement unit (IMU).

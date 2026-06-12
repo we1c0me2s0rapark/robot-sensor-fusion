@@ -31,14 +31,12 @@ Design goals:
 """
 
 from __future__ import annotations
+from state import StateIdx, STATE_DIM, ODOM_DIM, MAG_DIM
 import numpy as np
 
 # ---------------------------------------------------------------------
 # State and measurement dimensions
-# ---------------------------------------------------------------------
-
-_N = 5  # state dimension: [px, py, theta, v, omega]
-_M = 2  # measurement dimension: [v, omega]
+# # -------------------------------------------------------------------
 
 
 class EKF:
@@ -56,6 +54,7 @@ class EKF:
             0.01, 0.01, 0.001, 0.1, 0.01
         ),
         odom_noise_std: tuple[float, float] = (0.05, 0.01),
+        mag_noise_std: float | None = None,
         init_state: np.ndarray | None = None,
         init_cov_diag: tuple[float, ...] = (1.0, 1.0, 0.1, 1.0, 0.1),
     ) -> None:
@@ -74,7 +73,7 @@ class EKF:
         self._x = (
             np.array(init_state, dtype=np.float64)
             if init_state is not None
-            else np.zeros(_N, dtype=np.float64)
+            else np.zeros(STATE_DIM, dtype=np.float64)
         )
 
         self._P = np.diag(np.array(init_cov_diag, dtype=np.float64))
@@ -88,22 +87,30 @@ class EKF:
         r = np.array(odom_noise_std, dtype=np.float64) ** 2
         self._R = np.diag(r)
 
+        self._R_mag = None
+        if mag_noise_std is not None:
+            self._R_mag = np.array([[mag_noise_std ** 2]], dtype=np.float64)
+
         # -----------------------------------------------------------------
         # Measurement model
         # -----------------------------------------------------------------
         # Odometry observes [v, omega] directly from state indices [3, 4]
-        self._H = np.zeros((_M, _N), dtype=np.float64)
-        self._H[0, 3] = 1.0
-        self._H[1, 4] = 1.0
+        self._H = np.zeros((ODOM_DIM, STATE_DIM), dtype=np.float64)
+        self._H[0, StateIdx.V] = 1.0
+        self._H[1, StateIdx.OMEGA] = 1.0
+
+        self._H_mag = np.zeros((MAG_DIM, STATE_DIM), dtype=np.float64)
+        self._H_mag[0, StateIdx.THETA] = 1.0  # magnet
 
         # -----------------------------------------------------------------
         # Pre-allocated matrices for performance
         # -----------------------------------------------------------------
-        self._F  = np.eye(_N, dtype=np.float64)   # state Jacobian
-        self._S  = np.zeros((_M, _M), dtype=np.float64)
-        self._K  = np.zeros((_N, _M), dtype=np.float64)
-        self._I  = np.eye(_N, dtype=np.float64)
-        self._IKH = np.zeros((_N, _N), dtype=np.float64)
+        self._F  = np.eye(STATE_DIM, dtype=np.float64)   # state Jacobian
+        self._S  = np.zeros((ODOM_DIM, ODOM_DIM), dtype=np.float64)
+        self._K  = np.zeros((STATE_DIM, ODOM_DIM), dtype=np.float64)
+        self._K_mag = np.zeros((STATE_DIM, MAG_DIM), dtype=np.float64)
+        self._I  = np.eye(STATE_DIM, dtype=np.float64)
+        self._IKH = np.zeros((STATE_DIM, STATE_DIM), dtype=np.float64)
 
     # ---------------------------------------------------------------------
     # Public accessors
@@ -122,22 +129,22 @@ class EKF:
     @property
     def position(self) -> tuple[float, float]:
         """@brief Return estimated position (px, py)."""
-        return float(self._x[0]), float(self._x[1])
+        return float(self._x[StateIdx.PX]), float(self._x[StateIdx.PY])
 
     @property
     def heading(self) -> float:
         """@brief Return estimated heading in radians."""
-        return float(self._x[2])
+        return float(self._x[StateIdx.THETA])
 
     @property
     def velocity(self) -> float:
         """@brief Return estimated linear velocity in m/s."""
-        return float(self._x[3])
+        return float(self._x[StateIdx.V])
 
     @property
     def angular_velocity(self) -> float:
         """@brief Return estimated angular velocity in rad/s."""
-        return float(self._x[4])
+        return float(self._x[StateIdx.OMEGA])
 
     # ---------------------------------------------------------------------
     # Prediction step
@@ -181,11 +188,11 @@ class EKF:
         new_v = v + a_longitudinal * dt
         new_omega = omega_meas  # trust the gyro for this step
 
-        self._x[0] = new_px
-        self._x[1] = new_py
-        self._x[2] = new_theta
-        self._x[3] = new_v
-        self._x[4] = new_omega
+        self._x[StateIdx.PX] = new_px
+        self._x[StateIdx.PY] = new_py
+        self._x[StateIdx.THETA] = new_theta
+        self._x[StateIdx.V] = new_v
+        self._x[StateIdx.OMEGA] = new_omega
 
         # -----------------------------------------------------------------
         # Jacobian computation
@@ -197,25 +204,28 @@ class EKF:
         cos_t = np.cos(theta)
         sin_t = np.sin(theta)
 
+        # If omega ≈ 0, use straight-line motion Jacobian; otherwise, use arc motion Jacobian
         if abs(omega_meas) < 1e-9:
-            # Straight-line case Jacobian terms (position sensitivity to theta and velocity)
-            F[0, 2] = -v * dt * sin_t
-            F[1, 2] =  v * dt * cos_t
-            # d(px)/d(v) and d(py)/d(v)
-            F[0, 3] = dt * cos_t
-            F[1, 3] = dt * sin_t
+            # d(px)/d(theta) and d(py)/d(theta): position sensitivity to heading in straight-line motion
+            F[StateIdx.PX, StateIdx.THETA] = -v * dt * sin_t
+            F[StateIdx.PY, StateIdx.THETA] =  v * dt * cos_t
+            # d(px)/d(v) and d(py)/d(v): position sensitivity to linear velocity
+            F[StateIdx.PX, StateIdx.V] = dt * cos_t
+            F[StateIdx.PY, StateIdx.V] = dt * sin_t
         else:
             r = v / omega_meas
             cos_t1 = np.cos(theta + omega_meas * dt)
             sin_t1 = np.sin(theta + omega_meas * dt)
 
-            F[0, 2] = r * (cos_t1 - cos_t)
-            F[1, 2] = r * (sin_t1 - sin_t)
-            F[0, 3] = (sin_t1 - sin_t) / omega_meas
-            F[1, 3] = (cos_t - cos_t1) / omega_meas
+            # d(px)/d(theta) and d(py)/d(theta): position sensitivity to heading in arc motion
+            F[StateIdx.PX, StateIdx.THETA] = r * (cos_t1 - cos_t)
+            F[StateIdx.PY, StateIdx.THETA] = r * (sin_t1 - sin_t)
+            # d(px)/d(omega) and d(py)/d(omega): position sensitivity to turning rate
+            F[StateIdx.PX, StateIdx.OMEGA] = (sin_t1 - sin_t) / omega_meas
+            F[StateIdx.PY, StateIdx.OMEGA] = (cos_t - cos_t1) / omega_meas
 
         # d(v)/d(theta): acceleration projection depends on heading
-        F[3, 2] = (-ax * np.sin(theta) + ay * np.cos(theta)) * dt
+        F[StateIdx.V, StateIdx.THETA] = (-ax * np.sin(theta) + ay * np.cos(theta)) * dt
 
         # -----------------------------------------------------------------
         # Covariance propagation using linearised dynamics
@@ -248,6 +258,9 @@ class EKF:
         # Compute Kalman gain using explicit 2x2 matrix inverse for efficiency
         # (faster than np.linalg.solve)
         det = S[0, 0] * S[1, 1] - S[0, 1] * S[1, 0]
+        if det <= 0:
+            return  # guard against numerical breakdown
+
         S_inv = np.array(
             [[ S[1, 1], -S[0, 1]],
              [-S[1, 0],  S[0, 0]]],
@@ -260,10 +273,55 @@ class EKF:
         self._x += K @ y
 
         # Normalise heading
-        self._x[2] = (self._x[2] + np.pi) % (2 * np.pi) - np.pi
+        self._x[StateIdx.THETA] = (self._x[StateIdx.THETA] + np.pi) % (2 * np.pi) - np.pi
 
         # Covariance update using Joseph form for numerical stability
         IKH = self._IKH
         np.copyto(IKH, self._I - K @ self._H)
 
         self._P = IKH @ self._P @ IKH.T + K @ self._R @ K.T
+
+
+    def update_magnetometer(self, mag_reading: dict) -> None:
+        """
+        @brief EKF update step using magnetometer measurements of heading (theta).
+
+        @param mag_reading Dictionary containing:
+            - theta: measured heading in radians
+        """
+        if self._R_mag is None:
+            raise RuntimeError(
+                "update_magnetometer called but mag_noise_std was not set at construction."
+            )
+        
+        z = np.array([mag_reading["theta"]], dtype=np.float64)
+
+        # Innovation: y = z - H x
+        # Wrapped to [-pi, pi) to handle angle wraparound near ±pi boundary
+        y = z - self._H_mag @ self._x
+        y[0] = (y[0] + np.pi) % (2 * np.pi) - np.pi
+
+        # Innovation covariance S (1x1)
+        # Use local variable -- self._S is sized for odometry (2x2)
+        S = self._H_mag @ self._P @ self._H_mag.T + self._R_mag
+
+        # Guard against numerical breakdown -- S must be positive
+        if S[0, 0] <= 0:
+            return
+
+        # Kalman gain K (Nx1)
+        # S is 1x1 so inversion is a scalar reciprocal
+        S_inv = np.array([[1.0 / S[0, 0]]], dtype=np.float64)
+        K = self._K_mag   # use dedicated (5x1) buffer, not the odometry (5x2) buffer
+        np.copyto(K, self._P @ self._H_mag.T @ S_inv)
+
+        # State correction: x = x + K y
+        self._x += K @ y
+
+        # Normalise heading to [-pi, pi)
+        self._x[StateIdx.THETA] = (self._x[StateIdx.THETA] + np.pi) % (2 * np.pi) - np.pi
+
+        # Covariance correction using Joseph form:
+        # P = (I - K H) P (I - K H)^T + K R K^T
+        IKH = self._I - K @ self._H_mag   # local variable -- avoids shared buffer issue
+        self._P = IKH @ self._P @ IKH.T + K @ self._R_mag @ K.T

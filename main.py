@@ -34,8 +34,9 @@ import matplotlib.gridspec as gridspec
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
 from src.robot import Robot
-from src.sensors import IMUSensor, WheelOdometrySensor
+from src.sensors import IMUSensor, WheelOdometrySensor, MagnetometerSensor
 from src.ekf import EKF
+from src.state import StateIdx
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +53,7 @@ class SimConfig:
     """
     duration: float = 30.0      # Simulation duration in seconds
     imu_rate: float = 1000.0    # IMU sampling frequency in Hz
+    mag_rate: float = 50.0      # Magnetometer update frequency in Hz
     odom_rate: float = 50.0     # Odometry update frequency in Hz
     wheel_base: float = 0.5     # Distance between wheels in metres
     seed: int = 42              # Random seed for reproducibility
@@ -72,6 +74,18 @@ class IMUConfig:
     gyro_bias_drift:  float
 
 
+@dataclass
+class MagConfig:
+    """
+    @brief Noise parameters for a magnetometer preset.
+
+    @details
+    Defines noise characteristics for magnetometer simulation.
+    """
+    label: str
+    noise_std: float
+
+
 # ---------------------------------------------------------------------------
 # IMU presets
 # ---------------------------------------------------------------------------
@@ -90,6 +104,21 @@ IMU_CHEAP = IMUConfig(
     gyro_noise_std=0.05,
     accel_bias_drift=0.05,
     gyro_bias_drift=0.01,
+)
+
+
+# ---------------------------------------------------------------------------
+# Magnetometer presets
+# ---------------------------------------------------------------------------
+
+MAG_HIGH_QUALITY = MagConfig(
+    label="High-quality Magnetometer",
+    noise_std=0.01,
+)
+
+MAG_NOISE = MagConfig(
+    label="Cheap Magnetometer",
+    noise_std=0.5,
 )
 
 
@@ -141,6 +170,7 @@ class SimResult:
 def run_simulation(
     imu_cfg: IMUConfig,
     sim_cfg: SimConfig,
+    mag_cfg: MagConfig | None = None,
     use_odometry: bool = True,
 ) -> SimResult:
     """
@@ -148,6 +178,7 @@ def run_simulation(
 
     @param imu_cfg IMU noise and bias configuration
     @param sim_cfg Global simulation configuration
+    @param mag_cfg Magnetometer noise and bias configuration
     @param use_odometry If false, only IMU is used in EKF updates
 
     @return SimResult containing logged ground truth and estimates
@@ -166,6 +197,11 @@ def run_simulation(
         rng=np.random.default_rng(sim_cfg.seed),
     )
 
+    mag = MagnetometerSensor(
+        noise_std=mag_cfg.noise_std,
+        rng=np.random.default_rng(sim_cfg.seed + 2),
+    ) if mag_cfg is not None else None
+
     odom = WheelOdometrySensor(
         wheel_base=sim_cfg.wheel_base,
         noise_std=0.02,
@@ -176,16 +212,20 @@ def run_simulation(
     ekf = EKF(
         process_noise_std=(0.01, 0.01, 0.001, 0.1, 0.01),
         odom_noise_std=(0.05, 0.01),
+        mag_noise_std=mag_cfg.noise_std if mag_cfg is not None else None,
     )
 
     label = imu_cfg.label
     if not use_odometry:
         label += " (no odometry)"
+    if mag is not None:
+        label += f" + {mag_cfg.label}"
 
     result = SimResult(label=label)
 
     dt = 1.0 / sim_cfg.imu_rate
     odom_every = int(sim_cfg.imu_rate / sim_cfg.odom_rate)
+    mag_every = int(sim_cfg.imu_rate / sim_cfg.mag_rate)
     n_steps = int(sim_cfg.duration * sim_cfg.imu_rate)
 
     for step in range(n_steps):
@@ -209,17 +249,22 @@ def run_simulation(
             odom_reading = odom.read(robot)
             ekf.update_odometry(odom_reading)
 
+        # EKF update from magnetometer (runs at mag_rate)
+        if mag is not None and (step % mag_every == 0):
+            mag_reading = mag.read(robot)
+            ekf.update_magnetometer(mag_reading)
+
         # Record at 50 Hz to keep memory usage reasonable
         if step % odom_every == 0:
             est = ekf.state
             result.times.append(t)
             result.true_x.append(robot.x)
             result.true_y.append(robot.y)
-            result.est_x.append(est[0])
-            result.est_y.append(est[1])
+            result.est_x.append(est[StateIdx.PX])
+            result.est_y.append(est[StateIdx.PY])
 
-            pos_err = np.hypot(robot.x - est[0], robot.y - est[1])
-            vel_err = abs(robot.v - est[3])
+            pos_err = np.hypot(robot.x - est[StateIdx.PX], robot.y - est[StateIdx.PY])
+            vel_err = abs(robot.v - est[StateIdx.V])
 
             result.pos_error.append(pos_err)
             result.vel_error.append(vel_err)
@@ -247,7 +292,8 @@ def run_benchmark(sim_cfg: SimConfig) -> None:
 
     imu = IMUSensor(rng=rng)
     odom = WheelOdometrySensor(rng=rng)
-    ekf = EKF()
+    mag = MagnetometerSensor(rng=rng, noise_std=MAG_HIGH_QUALITY.noise_std)
+    ekf = EKF(mag_noise_std=MAG_HIGH_QUALITY.noise_std)
 
     dt = 1.0 / sim_cfg.imu_rate
     n = int(sim_cfg.imu_rate * 10) # 10 seconds worth of steps
@@ -255,6 +301,7 @@ def run_benchmark(sim_cfg: SimConfig) -> None:
     # Pre-generate readings so measurement is pure EKF time
     imu_readings = [imu.read(robot, dt) for _ in range(n)]
     odom_readings = [odom.read(robot) for _ in range(n // 20)]
+    mag_readings = [mag.read(robot) for _ in range(n // 20)]
 
     # Benchmark predict
     t0 = time.perf_counter()
@@ -274,10 +321,21 @@ def run_benchmark(sim_cfg: SimConfig) -> None:
     update_total = t1 - t0
     update_us = update_total / len(odom_readings) * 1e6
 
+    # Benchmark magnetometer update
+    t0 = time.perf_counter()
+    for reading in mag_readings:
+        ekf.update_magnetometer(reading)
+    t1 = time.perf_counter()
+
+    mag_update_total = t1 - t0
+    mag_update_us = mag_update_total / len(mag_readings) * 1e6
+
     print(f"  predict() : {predict_us:.2f} µs/call  "
           f"({n} calls in {predict_total*1000:.1f} ms)")
-    print(f"  update()  : {update_us:.2f} µs/call  "
+    print(f"  update_odometry()  : {update_us:.2f} µs/call  "
           f"({len(odom_readings)} calls in {update_total*1000:.1f} ms)")
+    print(f"  update_magnetometer()  : {mag_update_us:.2f} µs/call  "
+          f"({len(mag_readings)} calls in {mag_update_total*1000:.1f} ms)")
     print(f"  Budget at 1 kHz: 1000 µs -- "
           f"predict uses {predict_us/1000*100:.1f}% of that budget")
     print()
@@ -411,6 +469,31 @@ def main(argv: list[str] | None = None) -> None:
             title="Scenario 2: Full fusion (IMU + odometry) vs IMU-only dead-reckoning",
             output_path="plots/scenario2_fusion_vs_imuonly.png",
         )
+
+    if args.scenario in ("cheap", "all"):
+        print("\nScenario 3: High-quality IMU + good mag vs cheap IMU + noisy mag")
+        r_hq = run_simulation(IMU_HIGH_QUALITY, cfg, use_odometry=True, mag_cfg=MAG_HIGH_QUALITY)
+        r_cheap = run_simulation(IMU_CHEAP, cfg, use_odometry=True, mag_cfg=MAG_NOISE)
+        results_3 = [r_hq, r_cheap]
+        print_summary(results_3)
+        plot_scenario(
+            results_3,
+            title="Scenario 3: EKF with high-quality IMU vs cheap IMU",
+            output_path="plots/scenario3_imu_quality.png",
+        )
+
+    if args.scenario in ("fusion", "all"):
+        print("\nScenario 4: Full fusion vs IMU-only (cheap IMU) with noisy mag")
+        r_fused = run_simulation(IMU_CHEAP, cfg, use_odometry=True, mag_cfg=MAG_NOISE)
+        r_imu_only = run_simulation(IMU_CHEAP, cfg, use_odometry=False, mag_cfg=MAG_NOISE)
+        results_4 = [r_fused, r_imu_only]
+        print_summary(results_4)
+        plot_scenario(
+            results_4,
+            title="Scenario 4: Full fusion (IMU + odometry) vs IMU-only dead-reckoning",
+            output_path="plots/scenario4_fusion_vs_imuonly.png",
+        )
+    
 
     print("Done.")
 

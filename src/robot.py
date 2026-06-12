@@ -20,6 +20,7 @@ No environmental effects such as collisions, friction variations, or slip are mo
 """
 
 from __future__ import annotations
+from state import StateIdx, STATE_DIM
 import numpy as np
 
 
@@ -48,7 +49,13 @@ class Robot:
         @param theta Initial heading in radians
         """
         # True state vector: [x, y, theta, v, omega]
-        self._state = np.array([x, y, theta, 0.0, 0.0], dtype=np.float64)
+        # consistent with StateIdx usage throughout
+        self._state = np.zeros(STATE_DIM, dtype=np.float64)
+        self._state[StateIdx.PX]    = x
+        self._state[StateIdx.PY]    = y
+        self._state[StateIdx.THETA] = theta
+        self._state[StateIdx.V]     = 0.0
+        self._state[StateIdx.OMEGA] = 0.0
 
     # ---------------------------------------------------------------------
     # State accessors
@@ -57,27 +64,27 @@ class Robot:
     @property
     def x(self) -> float:
         """@brief Current x position in metres."""
-        return float(self._state[0])
+        return float(self._state[StateIdx.PX])
 
     @property
     def y(self) -> float:
         """@brief Current y position in metres."""
-        return float(self._state[1])
+        return float(self._state[StateIdx.PY])
 
     @property
     def theta(self) -> float:
         """@brief Current heading in radians."""
-        return float(self._state[2])
+        return float(self._state[StateIdx.THETA])
 
     @property
     def v(self) -> float:
         """@brief Current linear velocity in m/s."""
-        return float(self._state[3])
+        return float(self._state[StateIdx.V])
 
     @property
     def omega(self) -> float:
         """@brief Current angular velocity in rad/s."""
-        return float(self._state[4])
+        return float(self._state[StateIdx.OMEGA])
 
     @property
     def state(self) -> np.ndarray:
@@ -99,8 +106,8 @@ class Robot:
         @param v Linear velocity in m/s
         @param omega Angular velocity in rad/s
         """
-        self._state[3] = v
-        self._state[4] = omega
+        self._state[StateIdx.V] = v
+        self._state[StateIdx.OMEGA] = omega
 
     def step(self, dt: float) -> None:
         """
@@ -130,6 +137,6 @@ class Robot:
         # Normalise angle to [-pi, pi)
         theta = (theta + np.pi) % (2 * np.pi) - np.pi
 
-        self._state[0] = x
-        self._state[1] = y
-        self._state[2] = theta
+        self._state[StateIdx.PX] = x
+        self._state[StateIdx.PY] = y
+        self._state[StateIdx.THETA] = theta
